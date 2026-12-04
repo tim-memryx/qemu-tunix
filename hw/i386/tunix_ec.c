@@ -19,6 +19,7 @@ struct TunixEC {
     MemoryRegion data, control;
     uint8_t bytes[256], command, address, output, query;
     unsigned phase;
+    uint32_t query_repeat, remaining;
     bool obf, stuck, ecdt, global_lock;
     uint64_t errors, reads;
 };
@@ -56,7 +57,9 @@ static void ec_write(void *opaque, hwaddr address, uint64_t value,
         s->phase = 0;
         if (value == 0x84) {
             s->output = s->query;
-            s->query = 0;
+            if (s->remaining && !--s->remaining) {
+                s->query = 0;
+            }
             s->obf = true;
         } else if (value != 0x80 && value != 0x81) {
             s->errors++;
@@ -113,6 +116,7 @@ static void ec_query(Object *obj, Visitor *v, const char *name, void *opaque,
         return;
     }
     s->query = value;
+    s->remaining = MAX(s->query_repeat, 1u);
     /* GPE 7 is unused by the bounded Q35 fixture's ordinary devices. */
     acpi_send_event(DEVICE(X86_MACHINE(qdev_get_machine())->acpi_dev),
                     ACPI_GENERIC_ERROR);
@@ -169,10 +173,12 @@ static void ec_reset(DeviceState *dev)
     s->command = s->address = s->output = s->query = 0;
     s->phase = 0;
     s->obf = false;
+    s->remaining = 0;
     s->errors = s->reads = 0;
 }
 
 static const Property ec_properties[] = {
+    DEFINE_PROP_UINT32("query-repeat", TunixEC, query_repeat, 1),
     DEFINE_PROP_BOOL("stuck", TunixEC, stuck, false),
     DEFINE_PROP_BOOL("ecdt", TunixEC, ecdt, true),
     DEFINE_PROP_BOOL("global-lock", TunixEC, global_lock, false),

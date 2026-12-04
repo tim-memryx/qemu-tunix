@@ -1275,14 +1275,12 @@ static void enable_nodma_mode(AMDVIAddressSpace *as)
  * enable the corresponding IOMMU memory region to allow for DMA translation if
  * appropriate.
  */
-static void amdvi_update_addr_translation_mode(AMDVIState *s, uint16_t devid)
+static void amdvi_update_addr_translation_mode(AMDVIAddressSpace *as)
 {
     uint8_t dte_mode;
-    AMDVIAddressSpace *as;
     uint64_t dte[4] = { 0 };
     int ret;
 
-    as = amdvi_get_as_by_devid(s, devid);
     if (!as) {
         return;
     }
@@ -1337,7 +1335,7 @@ static void amdvi_inval_devtab_entry(AMDVIState *s, uint64_t *cmd)
      * for paging or not, and configure the corresponding memory regions.
      */
     if (s->dma_remap) {
-        amdvi_update_addr_translation_mode(s, devid);
+        amdvi_update_addr_translation_mode(amdvi_get_as_by_devid(s, devid));
     }
 }
 
@@ -1369,6 +1367,18 @@ static void amdvi_inval_all(AMDVIState *s, uint64_t *cmd)
     amdvi_intremap_inval_notify_all(s, true, 0, 0);
 
     amdvi_iotlb_reset(s);
+
+    /* A global invalidation also invalidates every cached DTE mode, including
+     * emulated devices without external mapping notifiers. */
+    if (s->dma_remap) {
+        GHashTableIter iter;
+        gpointer value;
+
+        g_hash_table_iter_init(&iter, s->address_spaces);
+        while (g_hash_table_iter_next(&iter, NULL, &value)) {
+            amdvi_update_addr_translation_mode(value);
+        }
+    }
 
     /*
      * Fully replay the address space i.e. send both UNMAP and MAP events in
@@ -2545,6 +2555,9 @@ static AddressSpace *amdvi_host_dma_iommu(PCIBus *bus, void *opaque, int devfn)
                                             &amdvi_dev_as->iommu_ir, 1);
 
         amdvi_switch_address_space(amdvi_dev_as);
+        if (s->enabled && s->dma_remap) {
+            amdvi_update_addr_translation_mode(amdvi_dev_as);
+        }
     }
     return &amdvi_dev_as->as;
 }
