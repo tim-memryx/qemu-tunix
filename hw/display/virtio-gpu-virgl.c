@@ -12,6 +12,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "system/dma.h"
 #include "qemu/error-report.h"
 #include "qemu/iov.h"
 #include "trace.h"
@@ -48,6 +49,8 @@ struct virtio_gpu_virgl_resource {
     struct virtio_gpu_simple_resource base;
     MemoryRegion *mr;
     void *map_fixed;
+    bool upload_only;
+    bool writable_backing;
 };
 
 static struct virtio_gpu_virgl_resource *
@@ -336,12 +339,12 @@ static void virgl_cmd_create_resource_2d(VirtIOGPU *g,
     }
 
     res = g_new0(struct virtio_gpu_virgl_resource, 1);
+    res->upload_only = true;
     res->base.width = c2d.width;
     res->base.height = c2d.height;
     res->base.format = c2d.format;
     res->base.resource_id = c2d.resource_id;
     res->base.dmabuf_fd = -1;
-    QTAILQ_INSERT_HEAD(&g->reslist, &res->base, next);
 
     args.handle = c2d.resource_id;
     args.target = 2;
@@ -354,7 +357,12 @@ static void virgl_cmd_create_resource_2d(VirtIOGPU *g,
     args.last_level = 0;
     args.nr_samples = 0;
     args.flags = VIRTIO_GPU_RESOURCE_FLAG_Y_0_TOP;
-    virgl_renderer_resource_create(&args, NULL, 0);
+    if (virgl_renderer_resource_create(&args, NULL, 0)) {
+        g_free(res);
+        cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
+        return;
+    }
+    QTAILQ_INSERT_HEAD(&g->reslist, &res->base, next);
 }
 
 static void virgl_cmd_create_resource_3d(VirtIOGPU *g,
@@ -389,7 +397,6 @@ static void virgl_cmd_create_resource_3d(VirtIOGPU *g,
     res->base.format = c3d.format;
     res->base.resource_id = c3d.resource_id;
     res->base.dmabuf_fd = -1;
-    QTAILQ_INSERT_HEAD(&g->reslist, &res->base, next);
 
     args.handle = c3d.resource_id;
     args.target = c3d.target;
@@ -402,7 +409,44 @@ static void virgl_cmd_create_resource_3d(VirtIOGPU *g,
     args.last_level = c3d.last_level;
     args.nr_samples = c3d.nr_samples;
     args.flags = c3d.flags;
-    virgl_renderer_resource_create(&args, NULL, 0);
+    if (virgl_renderer_resource_create(&args, NULL, 0)) {
+        g_free(res);
+        cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
+        return;
+    }
+    QTAILQ_INSERT_HEAD(&g->reslist, &res->base, next);
+}
+
+/* Writable renderer pointers must have both DMA permissions for the same
+ * RAM bytes. Hold both mappings until the renderer relinquishes the iovec. */
+static void virgl_release_write_maps(VirtIOGPU *g, struct iovec *iov,
+                                     unsigned count, bool dirty)
+{
+    for (unsigned i = 0; i < count; i++) {
+        dma_memory_unmap(VIRTIO_DEVICE(g)->dma_as, iov[i].iov_base,
+                         iov[i].iov_len, DMA_DIRECTION_FROM_DEVICE,
+                         dirty ? iov[i].iov_len : 0);
+    }
+}
+
+static bool virgl_acquire_write_maps(VirtIOGPU *g, uint64_t *addr,
+                                     struct iovec *iov, unsigned count)
+{
+    for (unsigned i = 0; i < count; i++) {
+        hwaddr len = iov[i].iov_len;
+        void *ptr = dma_memory_map(VIRTIO_DEVICE(g)->dma_as, addr[i], &len,
+                                   DMA_DIRECTION_FROM_DEVICE,
+                                   MEMTXATTRS_UNSPECIFIED);
+        if (!ptr || ptr != iov[i].iov_base || len != iov[i].iov_len) {
+            if (ptr) {
+                dma_memory_unmap(VIRTIO_DEVICE(g)->dma_as, ptr, len,
+                                 DMA_DIRECTION_FROM_DEVICE, 0);
+            }
+            virgl_release_write_maps(g, iov, i, false);
+            return false;
+        }
+    }
+    return true;
 }
 
 static int
@@ -427,7 +471,13 @@ virtio_gpu_virgl_resource_unref(VirtIOGPU *g,
     virgl_renderer_resource_detach_iov(res->base.resource_id,
                                        &res_iovs,
                                        &num_iovs);
+    if (res->upload_only) {
+        virtio_gpu_cleanup_mapping(g, &res->base);
+    }
     if (res_iovs != NULL && num_iovs != 0) {
+        if (res->writable_backing) {
+            virgl_release_write_maps(g, res_iovs, num_iovs, true);
+        }
         virtio_gpu_cleanup_mapping_iov(g, res_iovs, num_iovs);
     }
     virgl_renderer_resource_unref(res->base.resource_id);
@@ -480,8 +530,12 @@ static void virgl_cmd_context_create(VirtIOGPU *g,
     struct virtio_gpu_ctx_create cc;
 
     VIRTIO_GPU_FILL_CMD(cc);
+    if (!cc.hdr.ctx_id || cc.nlen > sizeof(cc.debug_name)) {
+        cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
+        return;
+    }
     trace_virtio_gpu_cmd_ctx_create(cc.hdr.ctx_id,
-                                    cc.debug_name);
+                                    (int)cc.nlen, cc.debug_name);
 
     if (cc.context_init) {
         if (!virtio_gpu_context_init_enabled(g->parent_obj.conf)) {
@@ -492,15 +546,17 @@ static void virgl_cmd_context_create(VirtIOGPU *g,
         }
 
 #if VIRGL_VERSION_MAJOR >= 1
-        virgl_renderer_context_create_with_flags(cc.hdr.ctx_id,
-                                                 cc.context_init,
-                                                 cc.nlen,
-                                                 cc.debug_name);
+        if (virgl_renderer_context_create_with_flags(cc.hdr.ctx_id, cc.context_init,
+                                                     cc.nlen, cc.debug_name)) {
+            cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
+        }
         return;
 #endif
     }
 
-    virgl_renderer_context_create(cc.hdr.ctx_id, cc.nlen, cc.debug_name);
+    if (virgl_renderer_context_create(cc.hdr.ctx_id, cc.nlen, cc.debug_name)) {
+        cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
+    }
 }
 
 static void virgl_cmd_context_destroy(VirtIOGPU *g,
@@ -612,9 +668,9 @@ static void virgl_cmd_submit_3d(VirtIOGPU *g,
     VIRTIO_GPU_FILL_CMD(cs);
     trace_virtio_gpu_cmd_ctx_submit(cs.hdr.ctx_id, cs.size);
 
-    if (cs.size > VIRTIO_GPU_MAX_CMD_SUBMIT_SIZE) {
+    if ((cs.size % sizeof(uint32_t)) || cs.size > VIRTIO_GPU_MAX_CMD_SUBMIT_SIZE) {
         qemu_log_mask(LOG_GUEST_ERROR,
-                      "%s: command buffer too large (%u)\n",
+                      "%s: invalid command buffer size (%u)\n",
                       __func__, cs.size);
         cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
         return;
@@ -639,7 +695,9 @@ static void virgl_cmd_submit_3d(VirtIOGPU *g,
         g->stats.bytes_3d += cs.size;
     }
 
-    virgl_renderer_submit_cmd(buf, cs.hdr.ctx_id, cs.size / 4);
+    if (virgl_renderer_submit_cmd(buf, cs.hdr.ctx_id, cs.size / 4)) {
+        cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
+    }
 
 out:
     g_free(buf);
@@ -661,13 +719,22 @@ static void virgl_cmd_transfer_to_host_2d(VirtIOGPU *g,
     box.h = t2d.r.height;
     box.d = 1;
 
-    virgl_renderer_transfer_write_iov(t2d.resource_id,
+    struct virtio_gpu_virgl_resource *res =
+        virtio_gpu_virgl_find_resource(g, t2d.resource_id);
+    if (!res) {
+        cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
+        return;
+    }
+    if (virgl_renderer_transfer_write_iov(t2d.resource_id,
                                       0,
                                       0,
                                       0,
                                       0,
                                       (struct virgl_box *)&box,
-                                      t2d.offset, NULL, 0);
+                                      t2d.offset, res->upload_only ? res->base.iov : NULL,
+                                      res->upload_only ? res->base.iov_cnt : 0)) {
+        cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
+    }
 }
 
 static void virgl_cmd_transfer_to_host_3d(VirtIOGPU *g,
@@ -678,13 +745,15 @@ static void virgl_cmd_transfer_to_host_3d(VirtIOGPU *g,
     VIRTIO_GPU_FILL_CMD(t3d);
     trace_virtio_gpu_cmd_res_xfer_toh_3d(t3d.resource_id);
 
-    virgl_renderer_transfer_write_iov(t3d.resource_id,
-                                      t3d.hdr.ctx_id,
-                                      t3d.level,
-                                      t3d.stride,
-                                      t3d.layer_stride,
-                                      (struct virgl_box *)&t3d.box,
-                                      t3d.offset, NULL, 0);
+    if (virgl_renderer_transfer_write_iov(t3d.resource_id,
+                                          t3d.hdr.ctx_id,
+                                          t3d.level,
+                                          t3d.stride,
+                                          t3d.layer_stride,
+                                          (struct virgl_box *)&t3d.box,
+                                          t3d.offset, NULL, 0)) {
+        cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
+    }
 }
 
 static void
@@ -696,13 +765,15 @@ virgl_cmd_transfer_from_host_3d(VirtIOGPU *g,
     VIRTIO_GPU_FILL_CMD(tf3d);
     trace_virtio_gpu_cmd_res_xfer_fromh_3d(tf3d.resource_id);
 
-    virgl_renderer_transfer_read_iov(tf3d.resource_id,
-                                     tf3d.hdr.ctx_id,
-                                     tf3d.level,
-                                     tf3d.stride,
-                                     tf3d.layer_stride,
-                                     (struct virgl_box *)&tf3d.box,
-                                     tf3d.offset, NULL, 0);
+    if (virgl_renderer_transfer_read_iov(tf3d.resource_id,
+                                         tf3d.hdr.ctx_id,
+                                         tf3d.level,
+                                         tf3d.stride,
+                                         tf3d.layer_stride,
+                                         (struct virgl_box *)&tf3d.box,
+                                         tf3d.offset, NULL, 0)) {
+        cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
+    }
 }
 
 
@@ -717,18 +788,40 @@ static void virgl_resource_attach_backing(VirtIOGPU *g,
     VIRTIO_GPU_FILL_CMD(att_rb);
     trace_virtio_gpu_cmd_res_back_attach(att_rb.resource_id);
 
+    struct virtio_gpu_virgl_resource *res =
+        virtio_gpu_virgl_find_resource(g, att_rb.resource_id);
+    g_autofree uint64_t *addresses = NULL;
+    if (!res || !att_rb.nr_entries || res->base.iov || res->writable_backing) {
+        cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
+        return;
+    }
     ret = virtio_gpu_create_mapping_iov(g, att_rb.nr_entries, sizeof(att_rb),
-                                        cmd, NULL, &res_iovs, &res_niov);
+                                        cmd, &addresses, &res_iovs, &res_niov);
     if (ret < 0) {
         cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
         return;
     }
 
+    if (res->upload_only) {
+        /* Pass the read-only iovec only to explicit uploads. */
+        res->base.iov = res_iovs;
+        res->base.iov_cnt = res_niov;
+        return;
+    }
+    if (!virgl_acquire_write_maps(g, addresses, res_iovs, res_niov)) {
+        cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
+        virtio_gpu_cleanup_mapping_iov(g, res_iovs, res_niov);
+        return;
+    }
     ret = virgl_renderer_resource_attach_iov(att_rb.resource_id,
                                              res_iovs, res_niov);
 
-    if (ret != 0)
+    res->writable_backing = ret == 0;
+    if (ret != 0) {
+        cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
+        virgl_release_write_maps(g, res_iovs, res_niov, false);
         virtio_gpu_cleanup_mapping_iov(g, res_iovs, res_niov);
+    }
 }
 
 static void virgl_resource_detach_backing(VirtIOGPU *g,
@@ -741,11 +834,25 @@ static void virgl_resource_detach_backing(VirtIOGPU *g,
     VIRTIO_GPU_FILL_CMD(detach_rb);
     trace_virtio_gpu_cmd_res_back_detach(detach_rb.resource_id);
 
+    struct virtio_gpu_virgl_resource *res =
+        virtio_gpu_virgl_find_resource(g, detach_rb.resource_id);
+    if (!res) {
+        cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
+        return;
+    }
+    if (res->upload_only) {
+        virtio_gpu_cleanup_mapping(g, &res->base);
+        return;
+    }
     virgl_renderer_resource_detach_iov(detach_rb.resource_id,
                                        &res_iovs,
                                        &num_iovs);
     if (res_iovs == NULL || num_iovs == 0) {
         return;
+    }
+    if (res->writable_backing) {
+        virgl_release_write_maps(g, res_iovs, num_iovs, true);
+        res->writable_backing = false;
     }
     virtio_gpu_cleanup_mapping_iov(g, res_iovs, num_iovs);
 }
@@ -792,6 +899,8 @@ static void virgl_cmd_get_capset_info(VirtIOGPU *g,
                                    &resp.capset_max_version,
                                    &resp.capset_max_size);
     }
+    trace_virtio_gpu_capset_info(info.capset_index, resp.capset_id,
+                               resp.capset_max_version, resp.capset_max_size);
     resp.hdr.type = VIRTIO_GPU_RESP_OK_CAPSET_INFO;
     virtio_gpu_ctrl_response(g, cmd, &resp.hdr, sizeof(resp));
 }

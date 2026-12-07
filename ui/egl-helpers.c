@@ -741,14 +741,15 @@ void egl_cleanup(void)
         qemu_egl_rn_ctx = NULL;
     }
 
-#ifdef CONFIG_GBM
-    g_clear_pointer(&qemu_egl_rn_gbm_dev, gbm_device_destroy);
-    g_clear_fd(&qemu_egl_rn_fd, NULL);
-#endif
-
     if (qemu_egl_display) {
         eglReleaseThread();
         eglTerminate(qemu_egl_display);
         qemu_egl_display = NULL;
     }
+
+    /* EGL retains its native GBM display until termination. */
+#ifdef CONFIG_GBM
+    g_clear_pointer(&qemu_egl_rn_gbm_dev, gbm_device_destroy);
+    g_clear_fd(&qemu_egl_rn_fd, NULL);
+#endif
 }

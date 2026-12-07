@@ -209,7 +209,7 @@ rutabaga_cmd_context_create(VirtIOGPU *g,
     VirtIOGPURutabaga *vr = VIRTIO_GPU_RUTABAGA(g);
 
     VIRTIO_GPU_FILL_CMD(cc);
-    trace_virtio_gpu_cmd_ctx_create(cc.hdr.ctx_id,
+    trace_virtio_gpu_cmd_ctx_create(cc.hdr.ctx_id, (int)MIN(cc.nlen, sizeof(cc.debug_name)),
                                     cc.debug_name);
 
     result = rutabaga_context_create(vr->rutabaga, cc.hdr.ctx_id,
